@@ -1,0 +1,6 @@
+frames/
+build/
+out/
+test_frames/
+__pycache__/
+*.pyc

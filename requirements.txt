@@ -1,0 +1,4 @@
+numpy
+pillow
+# optional, for tools/align.py (more exact word timings):
+# faster-whisper

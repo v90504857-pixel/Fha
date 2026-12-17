@@ -1,0 +1,122 @@
+name: render-bell-story
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Quality: draft (540x960, fast check) | standard (720x1280) | final (1080x1920)"
+        type: choice
+        default: draft
+        options: [draft, standard, final]
+      chunk:
+        description: "Frames per render job (smaller = more parallel jobs)"
+        type: string
+        default: "40"
+      align:
+        description: "Refine word timings with Whisper (recommended)"
+        type: boolean
+        default: true
+
+jobs:
+  prep:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          pip install numpy pillow
+      - name: Whisper word timings (optional)
+        if: ${{ inputs.align }}
+        continue-on-error: true
+        run: |
+          pip install faster-whisper
+          python tools/align.py
+      - name: Timeline, voice envelope, captions, audio mix
+        run: |
+          python tools/plan.py
+          python tools/make_env.py
+          python tools/make_captions.py
+          python tools/make_audio.py
+      - name: Plan render jobs
+        id: plan
+        run: echo "matrix=$(python tools/plan_matrix.py ${{ inputs.preset }} ${{ inputs.chunk }})" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prep
+          path: |
+            data
+            build
+          retention-days: 3
+
+  render:
+    needs: prep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.prep.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install Blender + tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender ffmpeg xvfb fonts-dejavu-core
+          pip install numpy pillow
+      - uses: actions/download-artifact@v4
+        with: { name: prep, path: . }
+      - name: Draw sprites and cards
+        run: |
+          python tools/make_sprites.py
+          python tools/make_cards.py
+      - name: Render frames (shot ${{ matrix.shot }}, ${{ matrix.start }}-${{ matrix.end }})
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          mkdir -p frames build/seg
+          xvfb-run -a blender -b -P blender/render.py -- --shot ${{ matrix.shot }} --start ${{ matrix.start }} --end ${{ matrix.end }} --preset ${{ inputs.preset }} --out frames
+      - name: Encode segment
+        run: |
+          STEP=1; [ "${{ inputs.preset }}" = "draft" ] && STEP=2
+          bash tools/encode_chunk.sh frames/shot$(printf %02d ${{ matrix.shot }}) build/seg/${{ matrix.name }}.mp4 ${{ matrix.start }} ${{ matrix.end }} $STEP
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seg-${{ matrix.name }}
+          path: build/seg/${{ matrix.name }}.mp4
+          retention-days: 1
+
+  assemble:
+    needs: render
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - uses: actions/download-artifact@v4
+        with: { name: prep, path: . }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: seg-*
+          path: build/seg
+          merge-multiple: true
+      - name: Join segments, burn captions, add audio
+        run: python tools/assemble.py build/seg out/bell_story.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bell-story-video
+          path: |
+            out/bell_story.mp4
+            build/mix.wav
+            build/captions.ass
+          retention-days: 14
